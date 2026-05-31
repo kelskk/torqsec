@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+import sqlite3, os, hashlib, getpass, curses, time
+
+GREEN="\033[92m"; RESET="\033[0m"
+DB_FILE=".torqsec.db"
+history=[]
+
+USER=os.getenv("TORQ_USER") or "kelsk"
+PASS=os.getenv("TORQ_PASS") or "kelsk@12"
+
+def hashp(s): return hashlib.sha256(s.encode()).hexdigest()
+
+BANNER=f"""{GREEN}
+████████╗ ██████╗ ██████╗  ██████╗ ███████╗███████╗ ██████╗
+╚══██╔══╝██╔═══██╗██╔══██╗██╔═══██╗██╔════╝██╔════╝██╔════╝
+   ██║   ██║   ██║██████╔╝██║   ██║███████╗█████╗  ██║     
+   ██║   ██║   ██║██╔══██╗██║▄▄ ██║╚════██║██╔══╝  ██║     
+   ██║   ╚██████╔╝██║  ██║╚██████╔╝███████║███████╗╚██████╗
+   ╚═╝    ╚═════╝ ╚═╝  ╚═╝ ╚══▀▀═╝ ╚══════╝╚══════╝ ╚═════╝
+TorqSec - by kelsk
+{RESET}
+"""
+
+def add_history(c): history.append((time.time(),c))
+
+def historico():
+    now=time.time()
+    for t,c in history:
+        if now-t<=300:
+            print(GREEN+c+RESET)
+
+def login():
+    while True:
+        u=input(GREEN+"User: "+RESET)
+        p=getpass.getpass(GREEN+"Password: "+RESET)
+        if u==USER and p==PASS: break
+        print(GREEN+"Login incorreto\n"+RESET)
+
+def init_db():
+    conn=sqlite3.connect(DB_FILE)
+    conn.execute("CREATE TABLE IF NOT EXISTS files(name TEXT PRIMARY KEY, content TEXT, password TEXT)")
+    return conn
+
+def normalizar(n): return n.strip().lower()
+
+def verify(p):
+    if not p: return True
+    return p==hashp(getpass.getpass(GREEN+"Senha do arquivo: "+RESET))
+
+# ---------------- EDITOR COM ROLAGEM ----------------
+def editor(conn, nome=None, modo="criar", texto=""):
+    linhas = texto.split("\n") if texto else [""]
+    y, x = 0, 0
+    scroll_y = 0
+    salvar = False
+
+    def main(stdscr):
+        nonlocal linhas, y, x, scroll_y, salvar
+        curses.curs_set(1)
+        stdscr.keypad(True)
+
+        while True:
+            stdscr.clear()
+            h, w = stdscr.getmaxyx()
+            
+            text_height = h - 2
+            
+            if y < scroll_y:
+                scroll_y = y
+            elif y >= scroll_y + text_height:
+                scroll_y = y - text_height + 1
+            
+            scroll_y = max(0, min(scroll_y, max(0, len(linhas) - text_height)))
+            
+            for i in range(scroll_y, min(scroll_y + text_height, len(linhas))):
+                screen_row = i - scroll_y
+                line = linhas[i]
+                try:
+                    stdscr.addstr(screen_row, 0, line[:w-1])
+                except curses.error:
+                    pass
+            
+            if len(linhas) > text_height:
+                percent = (scroll_y / max(1, len(linhas) - text_height))
+                scroll_pos = int(percent * (text_height - 1))
+                try:
+                    stdscr.addstr(scroll_pos, w-1, "█")
+                except:
+                    pass
+            
+            status = f" Linha {y+1}/{len(linhas)} | Col {x+1} | {len(linhas)} linhas "
+            try:
+                stdscr.addstr(h-2, 0, status[:w-1])
+                stdscr.addstr(h-1, 0, "^O salvar | ESC sair | ↑/↓ rolar | PgUp/PgDn")
+            except curses.error:
+                pass
+            
+            cursor_y = y - scroll_y
+            cursor_x = min(x, len(linhas[y]))
+            if 0 <= cursor_y < text_height:
+                stdscr.move(cursor_y, cursor_x)
+            
+            stdscr.refresh()
+            k = stdscr.getch()
+            
+            if k == 27:
+                break
+            elif k == 15:
+                salvar = True
+                break
+            elif k == curses.KEY_UP and y > 0:
+                y -= 1
+                x = min(x, len(linhas[y]))
+            elif k == curses.KEY_DOWN and y < len(linhas)-1:
+                y += 1
+                x = min(x, len(linhas[y]))
+            elif k == curses.KEY_LEFT:
+                if x > 0:
+                    x -= 1
+                elif y > 0:
+                    y -= 1
+                    x = len(linhas[y])
+            elif k == curses.KEY_RIGHT:
+                if x < len(linhas[y]):
+                    x += 1
+                elif y < len(linhas)-1:
+                    y += 1
+                    x = 0
+            elif k == curses.KEY_PPAGE:
+                y = max(0, y - text_height)
+                x = min(x, len(linhas[y]))
+            elif k == curses.KEY_NPAGE:
+                y = min(len(linhas)-1, y + text_height)
+                x = min(x, len(linhas[y]))
+            elif k == curses.KEY_HOME:
+                x = 0
+            elif k == curses.KEY_END:
+                x = len(linhas[y])
+            elif k in (127, curses.KEY_BACKSPACE, 8):
+                if x > 0:
+                    l = linhas[y]
+                    linhas[y] = l[:x-1] + l[x:]
+                    x -= 1
+                elif y > 0:
+                    prev = len(linhas[y-1])
+                    linhas[y-1] += linhas[y]
+                    linhas.pop(y)
+                    y -= 1
+                    x = prev
+            elif k == 10:
+                l = linhas[y]
+                linhas[y] = l[:x]
+                linhas.insert(y+1, l[x:])
+                y += 1
+                x = 0
+            elif k == 9:
+                for _ in range(4):
+                    l = linhas[y]
+                    linhas[y] = l[:x] + ' ' + l[x:]
+                    x += 1
+            elif 32 <= k <= 126:
+                l = linhas[y]
+                linhas[y] = l[:x] + chr(k) + l[x:]
+                x += 1
+
+    try:
+        curses.wrapper(main)
+    except Exception as e:
+        curses.endwin()
+        print(GREEN + f"[!] Erro no editor: {e}\n" + RESET)
+        return
+
+    if not salvar:
+        return
+
+    conteudo = "\n".join(linhas)
+
+    if modo == "criar":
+        if not nome:
+            nome = input(GREEN+"Nome: "+RESET)
+        nome = normalizar(nome)
+
+        senha = None
+        if input("Senha? (s/N): ").lower() == "s":
+            senha = hashp(getpass.getpass("Senha: "))
+
+        conn.execute("INSERT OR REPLACE INTO files VALUES(?,?,?)",(nome,conteudo,senha))
+        conn.commit()
+        print(GREEN + f"[+] Arquivo '{nome}' salvo com {len(linhas)} linhas" + RESET)
+
+    elif modo == "editar":
+        if input("Salvar alterações? (S/n): ").lower() != "n":
+            conn.execute("UPDATE files SET content=? WHERE name=?", (conteudo,nome))
+            conn.commit()
+            print(GREEN + f"[+] Alterações salvas em '{nome}'" + RESET)
+
+# ---------------- COMANDOS ----------------
+def criar(conn,n=None): editor(conn,n,"criar")
+
+def editar(conn,n):
+    n=normalizar(n)
+    r=conn.execute("SELECT content,password FROM files WHERE name=?", (n,)).fetchone()
+    if not r: 
+        print(GREEN + "Arquivo não existe" + RESET)
+        return
+    if not verify(r[1]): 
+        print(GREEN + "Senha incorreta" + RESET)
+        return
+    editor(conn,n,"editar",r[0])
+
+def mostrar(conn,n=None):
+    if n:
+        n=normalizar(n)
+        r=conn.execute("SELECT content,password FROM files WHERE name=?", (n,)).fetchone()
+        if not r: 
+            print(GREEN + "Arquivo não existe" + RESET)
+            return
+        if not verify(r[1]): 
+            print(GREEN + "Senha incorreta" + RESET)
+            return
+        print(GREEN + r[0] + RESET)
+        print(GREEN + f"\n[Fim do arquivo - {len(r[0].split(chr(10)))} linhas]" + RESET)
+    else:
+        arquivos = conn.execute("SELECT name FROM files").fetchall()
+        if arquivos:
+            print(GREEN + "\nArquivos disponíveis:" + RESET)
+            for r in arquivos:
+                print(f"  {GREEN}• {r[0]}{RESET}")
+        else:
+            print(GREEN + "Nenhum arquivo encontrado" + RESET)
+
+def excluir(conn,n):
+    n=normalizar(n)
+    r=conn.execute("SELECT password FROM files WHERE name=?", (n,)).fetchone()
+    if not r: 
+        print(GREEN + "Arquivo não existe" + RESET)
+        return
+    if not verify(r[0]): 
+        print(GREEN + "Senha incorreta" + RESET)
+        return
+    if input(GREEN + "Excluir? (s/N): " + RESET).lower()=="s":
+        conn.execute("DELETE FROM files WHERE name=?", (n,))
+        conn.commit()
+        print(GREEN + f"[+] Arquivo '{n}' excluído" + RESET)
+
+def colocar_senha(conn,n):
+    n=normalizar(n)
+    r=conn.execute("SELECT password FROM files WHERE name=?", (n,)).fetchone()
+    if not r: 
+        print(GREEN + "Arquivo não existe" + RESET)
+        return
+    if r[0]:
+        print(GREEN + "Arquivo já possui senha. Use 'mudar senha'" + RESET)
+        return
+    nova=getpass.getpass(GREEN + "Nova senha: " + RESET)
+    conf=getpass.getpass(GREEN + "Confirme a senha: " + RESET)
+    if nova != conf:
+        print(GREEN + "Senhas não conferem" + RESET)
+        return
+    conn.execute("UPDATE files SET password=? WHERE name=?", (hashp(nova),n))
+    conn.commit()
+    print(GREEN + f"[+] Senha adicionada ao arquivo '{n}'" + RESET)
+
+def mudar_senha(conn,n):
+    n=normalizar(n)
+    r=conn.execute("SELECT password FROM files WHERE name=?", (n,)).fetchone()
+    if not r: 
+        print(GREEN + "Arquivo não existe" + RESET)
+        return
+    print(GREEN + "Senha atual:" + RESET)
+    if not verify(r[0]): 
+        print(GREEN + "Senha incorreta" + RESET)
+        return
+    nova=getpass.getpass(GREEN + "Nova senha: " + RESET)
+    conf=getpass.getpass(GREEN + "Confirme a senha: " + RESET)
+    if nova != conf:
+        print(GREEN + "Senhas não conferem" + RESET)
+        return
+    conn.execute("UPDATE files SET password=? WHERE name=?", (hashp(nova),n))
+    conn.commit()
+    print(GREEN + f"[+] Senha alterada para '{n}'" + RESET)
+
+def remover_senha(conn,n):
+    n=normalizar(n)
+    r=conn.execute("SELECT password FROM files WHERE name=?", (n,)).fetchone()
+    if not r: 
+        print(GREEN + "Arquivo não existe" + RESET)
+        return
+    print(GREEN + "Senha atual:" + RESET)
+    if not verify(r[0]): 
+        print(GREEN + "Senha incorreta" + RESET)
+        return
+    if input(GREEN + "Remover senha? (s/N): " + RESET).lower()=="s":
+        conn.execute("UPDATE files SET password=NULL WHERE name=?", (n,))
+        conn.commit()
+        print(GREEN + f"[+] Senha removida de '{n}'" + RESET)
+
+def limpar():
+    os.system("clear" if os.name == "posix" else "cls")
+    print(BANNER)
+
+def limpar_arquivos(conn):
+    if input(GREEN + "Apagar TODOS os arquivos? (s/N): " + RESET).lower()=="s":
+        senha = getpass.getpass(GREEN + "Senha de administrador: " + RESET)
+        if senha == PASS:
+            conn.execute("DELETE FROM files")
+            conn.commit()
+            print(GREEN + "[+] Todos os arquivos foram apagados" + RESET)
+        else:
+            print(GREEN + "Senha incorreta" + RESET)
+
+def help_cmd():
+    print(f"""{GREEN}
+COMANDOS DISPONÍVEIS:
+{'='*40}
+  help                    - Mostra esta ajuda
+  criar [nome]            - Cria um novo arquivo
+  editar <arquivo>        - Edita um arquivo existente
+  mostrar                 - Lista todos os arquivos
+  mostrar <arquivo>       - Mostra o conteúdo de um arquivo
+  excluir <arquivo>       - Exclui um arquivo
+  colocar senha <arquivo> - Adiciona senha a um arquivo
+  mudar senha <arquivo>   - Altera a senha de um arquivo
+  remover senha <arquivo> - Remove a senha de um arquivo
+  historico               - Mostra comandos recentes (5min)
+  limpar                  - Limpa a tela
+  limpar arquivos         - Apaga TODOS os arquivos
+  sair                    - Sai do programa
+
+DICAS DO EDITOR:
+  ↑/↓          - Navegar entre linhas
+  ←/→          - Navegar entre caracteres
+  PgUp/PgDn    - Rolar página
+  Home/End     - Ir para início/fim da linha
+  Tab          - Insere 4 espaços
+  Ctrl+O       - Salvar
+  ESC          - Sair sem salvar
+{RESET}""")
+
+# ---------------- MAIN ----------------
+def main():
+    try:
+        login()
+        conn=init_db()
+        limpar()
+
+        while True:
+            try:
+                cmd=input(f"{GREEN}root@torqsec{RESET}:{GREEN}~#{RESET} ").strip()
+
+                if cmd:
+                    add_history(cmd)
+
+                p=cmd.split()
+                if not p: continue
+
+                if p[0]=="help": 
+                    help_cmd()
+                elif p[0]=="historico": 
+                    historico()
+                elif p[0]=="limpar":
+                    if len(p)>1 and p[1]=="arquivos": 
+                        limpar_arquivos(conn)
+                    else: 
+                        limpar()
+                elif p[0]=="criar": 
+                    criar(conn, p[1] if len(p)>1 else None)
+                elif p[0]=="editar" and len(p)>1: 
+                    editar(conn,p[1])
+                elif p[0]=="mostrar": 
+                    mostrar(conn, p[1] if len(p)>1 else None)
+                elif p[0]=="excluir" and len(p)>1: 
+                    excluir(conn,p[1])
+                elif p[0]=="colocar" and len(p)>2 and p[1]=="senha": 
+                    colocar_senha(conn,p[2])
+                elif p[0]=="mudar" and len(p)>2 and p[1]=="senha": 
+                    mudar_senha(conn,p[2])
+                elif p[0]=="remover" and len(p)>2 and p[1]=="senha": 
+                    remover_senha(conn,p[2])
+                elif p[0]=="sair": 
+                    print(GREEN + "\n[+] Saindo... Até mais!" + RESET)
+                    break
+                else:
+                    print(GREEN + f"[!] Comando inválido: '{p[0]}'. Digite 'help'" + RESET)
+                    
+            except KeyboardInterrupt:
+                print(GREEN + "\n\n[!] Use 'sair' para encerrar" + RESET)
+                continue
+            except EOFError:
+                break
+                
+    except Exception as e:
+        print(GREEN + f"\n[!] Erro fatal: {e}" + RESET)
+        return
+    finally:
+        if 'conn' in locals():
+            conn.close()
+
+if __name__=="__main__":
+    main()
